@@ -546,9 +546,16 @@ public abstract class AbstractEndpoint<S, U> {
      *    protocol host name uses the default SSLHostConfig configuration, and false otherwise
      */
     public boolean checkSni(String sniHostName, String protocolHostName) {
+        /*
+         * String.toLowerCase(Locale.ENGLISH) has slightly different behaviour to String.equalsIgnoreCase(String) so for
+         * consistency convert both host names to lower case first.
+         */
+        String lcProtocolHostName = protocolHostName != null ? protocolHostName.toLowerCase(Locale.ENGLISH) : null;
+        String lcSniHostName = sniHostName != null ? sniHostName.toLowerCase(Locale.ENGLISH) : null;
+
         return (!strictSni || !isSSLEnabled()
-                || (sniHostName != null && sniHostName.equalsIgnoreCase(protocolHostName))
-                || getSSLHostConfig(sniHostName) == getSSLHostConfig(protocolHostName));
+                || (lcSniHostName != null && lcSniHostName.equals(lcProtocolHostName))
+                || getSSLHostConfig(lcSniHostName) == getSSLHostConfig(lcProtocolHostName));
     }
 
 
