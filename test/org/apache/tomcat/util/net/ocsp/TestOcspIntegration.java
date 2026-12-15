@@ -25,6 +25,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.security.KeyStore;
@@ -48,6 +49,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.net.ssl.CertPathTrustManagerParameters;
 import javax.net.ssl.HttpsURLConnection;
@@ -97,6 +99,12 @@ public class TestOcspIntegration extends TomcatBaseTest {
     private static final String CLIENT_KEYSTORE_PASS = "client-password";
     private static final String OCSP_CLIENT_CERT_GOOD_RESPONSE = "ocsp-client-good.der";
     private static final String OCSP_CLIENT_CERT_REVOKED_RESPONSE = "ocsp-client-revoked.der";
+    // OCSPResponseStatus values (RFC 6960)
+    private static final byte OCSP_RESPONSE_STATUS_MALFORMED_REQUEST = 1;
+    private static final byte OCSP_RESPONSE_STATUS_INTERNAL_ERROR = 2;
+    private static final byte OCSP_RESPONSE_STATUS_TRY_LATER = 3;
+    private static final byte OCSP_RESPONSE_STATUS_SIG_REQUIRED = 5;
+    private static final byte OCSP_RESPONSE_STATUS_UNAUTHORIZED = 6;
 
     @Parameterized.Parameters(name = "{0}")
     public static Collection<Object[]> parameters() {
@@ -185,6 +193,62 @@ public class TestOcspIntegration extends TomcatBaseTest {
                 testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, false, true, true, ocspPort));
     }
 
+    /*
+     * The server verifies the client certificate and the OCSP responder for the client certificate returns a
+     * non-successful OCSP response status. Only tryLater and internalError (and a responder that is not available)
+     * may soft-fail. Any other non-successful status, or a response that is not a valid OCSP response, must cause
+     * the handshake to fail.
+     */
+    @Test
+    public void testOcspMalformedRequest_ServerVerifiesClientCertificateOnly() throws Exception {
+        doTestServerVerifiesClientCertificate(ocspResponseWithStatus(OCSP_RESPONSE_STATUS_MALFORMED_REQUEST),
+                HttpServletResponse.SC_OK, true);
+    }
+
+    @Test
+    public void testOcspInternalError_ServerVerifiesClientCertificateOnly() throws Exception {
+        doTestServerVerifiesClientCertificate(ocspResponseWithStatus(OCSP_RESPONSE_STATUS_INTERNAL_ERROR),
+                HttpServletResponse.SC_OK, false);
+    }
+
+    @Test
+    public void testOcspTryLater_ServerVerifiesClientCertificateOnly() throws Exception {
+        doTestServerVerifiesClientCertificate(ocspResponseWithStatus(OCSP_RESPONSE_STATUS_TRY_LATER),
+                HttpServletResponse.SC_OK, false);
+    }
+
+    @Test
+    public void testOcspSigRequired_ServerVerifiesClientCertificateOnly() throws Exception {
+        doTestServerVerifiesClientCertificate(ocspResponseWithStatus(OCSP_RESPONSE_STATUS_SIG_REQUIRED),
+                HttpServletResponse.SC_OK, true);
+    }
+
+    @Test
+    public void testOcspUnauthorized_ServerVerifiesClientCertificateOnly() throws Exception {
+        doTestServerVerifiesClientCertificate(ocspResponseWithStatus(OCSP_RESPONSE_STATUS_UNAUTHORIZED),
+                HttpServletResponse.SC_OK, true);
+    }
+
+    @Test
+    public void testOcspResponderHttpError_ServerVerifiesClientCertificateOnly() throws Exception {
+        doTestServerVerifiesClientCertificate(new byte[0], HttpServletResponse.SC_INTERNAL_SERVER_ERROR, false);
+    }
+
+    @Test
+    public void testOcspInvalidResponse_ServerVerifiesClientCertificateOnly() throws Exception {
+        doTestServerVerifiesClientCertificate("This is not an OCSP response".getBytes(StandardCharsets.ISO_8859_1),
+                HttpServletResponse.SC_OK, true);
+    }
+
+    @Test
+    public void testOcspOversizedResponse_ServerVerifiesClientCertificateOnly() throws Exception {
+        // A soft-failable response followed by enough trailing data to exceed the maximum permitted response size
+        byte[] response = new byte[70 * 1024];
+        byte[] tryLater = ocspResponseWithStatus(OCSP_RESPONSE_STATUS_TRY_LATER);
+        System.arraycopy(tryLater, 0, response, 0, tryLater.length);
+        doTestServerVerifiesClientCertificate(response, HttpServletResponse.SC_OK, true);
+    }
+
     public static void testLongUrlForOcspViaAIAWithTomcatNative(Tomcat tomcat) throws Exception {
         Assume.assumeFalse(tomcat.getConnector().getProtocolHandlerClassName().contains("Apr"));
         final int ocspResponderPortForClient = 8889;
@@ -212,6 +276,38 @@ public class TestOcspIntegration extends TomcatBaseTest {
             fakeOcspResponder.start();
             testOCSPAction.execute();
         }
+    }
+
+    private void doTestServerVerifiesClientCertificate(byte[] clientResponse, int httpStatus,
+            boolean handshakeFailureExpected) throws Exception {
+        Assume.assumeFalse("BoringSSL does not support OCSP in a compatible way",
+                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+        final int ocspResponderPortForClient = 8889;
+        Assume.assumeTrue("Port " + ocspResponderPortForClient + " is not available.",
+                isPortAvailable(ocspResponderPortForClient));
+        try (FakeOcspResponder fakeOcspResponder =
+                new FakeOcspResponder(clientResponse, ocspResponderPortForClient, httpStatus)) {
+            fakeOcspResponder.start();
+            boolean handshakeFailed = false;
+            try {
+                Assert.assertEquals(HttpServletResponse.SC_OK, testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
+            } catch (IOException e) {
+                if (!handshakeFailureExpected) {
+                    throw new AssertionError("Handshake failed when not expected to do so.", e);
+                }
+                handshakeFailed = true;
+            }
+            Assert.assertTrue("The OCSP responder for the client certificate was not queried",
+                    fakeOcspResponder.getRequestCount() > 0);
+            if (handshakeFailureExpected && !handshakeFailed) {
+                Assert.fail("Handshake did not fail when expected to do so.");
+            }
+        }
+    }
+
+    private static byte[] ocspResponseWithStatus(byte responseStatus) {
+        // OCSPResponse ::= SEQUENCE { responseStatus ENUMERATED } - no responseBytes for a non-successful status
+        return new byte[] { 0x30, 0x03, 0x0a, 0x01, responseStatus };
     }
 
     private int testOCSP(String pathToOcspResponse, boolean serverSideVerificationEnabled,
@@ -374,8 +470,10 @@ public class TestOcspIntegration extends TomcatBaseTest {
 
     private static class FakeOcspResponder implements Closeable {
         private final byte[] ocspResponse;
+        private final AtomicInteger requestCount = new AtomicInteger();
         private HttpServer server;
         private int port;
+        private int httpStatus = HttpServletResponse.SC_OK;
         private boolean strictPath = false;
         private String path = "/ocsp";
 
@@ -383,6 +481,11 @@ public class TestOcspIntegration extends TomcatBaseTest {
             this(ocspResponse, port);
             this.strictPath = strictPath;
             this.path = path;
+        }
+
+        FakeOcspResponder(byte[] ocspResponse, int port, int httpStatus) {
+            this(ocspResponse, port);
+            this.httpStatus = httpStatus;
         }
 
         FakeOcspResponder(byte[] ocspResponse, int port) {
@@ -401,16 +504,21 @@ public class TestOcspIntegration extends TomcatBaseTest {
                         return;
                     }
                 }
+                requestCount.incrementAndGet();
                 byte[] body = ocspResponse;
                 Headers headers = httpExchange.getResponseHeaders();
                 headers.add("Content-Type", "application/ocsp-response");
-                httpExchange.sendResponseHeaders(HttpServletResponse.SC_OK, body.length);
+                httpExchange.sendResponseHeaders(httpStatus, body.length == 0 ? -1 : body.length);
                 try (OutputStream os = httpExchange.getResponseBody()) {
                     os.write(body);
                 }
             });
             server.start();
             port = server.getAddress().getPort();
+        }
+
+        int getRequestCount() {
+            return requestCount.get();
         }
 
         String url() {
