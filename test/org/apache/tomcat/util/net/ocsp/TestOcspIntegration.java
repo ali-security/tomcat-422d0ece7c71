@@ -335,7 +335,8 @@ public class TestOcspIntegration extends TomcatBaseTest {
         File certificateFile = new File(getPath(SERVER_CERTIFICATE_PATH));
         File certificateKeyFile = new File(getPath(SERVER_CERTIFICATE_KEY_PATH));
         File certificateChainFile = new File(getPath(CA_CERTIFICATE_PATH));
-        initSsl(tomcat, serverSideVerificationEnabled, certificateFile, certificateKeyFile, certificateChainFile);
+        initSsl(tomcat, serverSideVerificationEnabled, certificateFile, certificateKeyFile, certificateChainFile,
+                sslImplementationName);
 
         TesterSupport.configureSSLImplementation(tomcat, sslImplementationName, useOpenSSL);
 
@@ -373,7 +374,7 @@ public class TestOcspIntegration extends TomcatBaseTest {
     }
 
     private static void initSsl(Tomcat tomcat, boolean serverSideVerificationEnabled, File certificateFile,
-            File certificateKeyFile, File certificateChainFile) {
+            File certificateKeyFile, File certificateChainFile, String sslImplementationName) {
         Connector connector = tomcat.getConnector();
         connector.setSecure(true);
         connector.setProperty("SSLEnabled", "true");
@@ -390,14 +391,18 @@ public class TestOcspIntegration extends TomcatBaseTest {
             sslHostConfig.setCertificateVerification("optionalNoCA");
         }
         sslHostConfig.setCaCertificateFile(certificateChainFile.getAbsolutePath());
-        // Need to use OpenSSLConf settings
-        OpenSSLConf conf = new OpenSSLConf();
-        sslHostConfig.setOpenSslConf(conf);
-        // Verification
-        OpenSSLConfCmd cmd = new OpenSSLConfCmd();
-        cmd.setName("OCSP_VERIFY_FLAGS");
-        cmd.setValue("16");
-        conf.addCmd(cmd);
+        // OCSP_VERIFY_FLAGS is only understood by the FFM OpenSSL implementation. Tomcat Native rejects it and
+        // the connector then fails to start.
+        if (!"org.apache.tomcat.util.net.openssl.OpenSSLImplementation".equals(sslImplementationName)) {
+            // Need to use OpenSSLConf settings
+            OpenSSLConf conf = new OpenSSLConf();
+            sslHostConfig.setOpenSslConf(conf);
+            // Verification
+            OpenSSLConfCmd cmd = new OpenSSLConfCmd();
+            cmd.setName("OCSP_VERIFY_FLAGS");
+            cmd.setValue("16");
+            conf.addCmd(cmd);
+        }
         connector.addSslHostConfig(sslHostConfig);
     }
 
